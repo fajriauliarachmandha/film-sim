@@ -28,6 +28,9 @@ const settingsFrom = (preset) => ({ ...preset, intensity: 1 })
 
 const ORIGINAL = settingsFrom(PRESETS[0])
 const NO_EDIT = { settings: ORIGINAL, lut: null }
+
+// crypto.randomUUID tidak ada di http selain localhost (misalnya tes di HP lewat IP)
+let lastId = 0
 const lutLabel = (lut) => lut.name.replace(/\.cube$/i, '')
 
 const saveFile = (blob, name) => {
@@ -144,7 +147,7 @@ export default function App() {
   function addPhotos(fileList) {
     const items = [...fileList]
       .filter((f) => f.type.startsWith('image/'))
-      .map((file) => ({ id: crypto.randomUUID(), file, settings, lut }))
+      .map((file) => ({ id: ++lastId, file, settings, lut }))
     if (!items.length) return
     setError('')
     setPhotos((list) => [...list, ...items])
@@ -325,12 +328,12 @@ export default function App() {
 
   return (
     <div
-      className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden"
+      className="flex h-dvh flex-col overflow-hidden"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => { e.preventDefault(); addPhotos(e.dataTransfer.files) }}
     >
       {/* toolbar */}
-      <header className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-card/80 px-4 py-2 backdrop-blur-xl">
+      <header className="flex shrink-0 items-center gap-2 border-b border-border bg-card/80 px-4 py-2 backdrop-blur-xl">
         <h1 className="mr-auto text-[17px] font-semibold">Film Sim</h1>
         <Button variant="ghost" size="icon" asChild>
           <label aria-label="Tambah foto" title="Tambah foto">
@@ -347,10 +350,10 @@ export default function App() {
       {error && <p role="alert" className="px-4 py-2 text-sm text-destructive">{error}</p>}
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 p-4">
-          <div className="relative flex h-[50dvh] items-center justify-center lg:h-auto lg:min-h-0 lg:flex-1">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-2 lg:gap-3 lg:p-4">
+          <div className="relative min-h-0 flex-1">
             {!photo && (
-              <div className="flex flex-col items-center gap-3 text-center">
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
                 <ImagePlus className="size-12 text-muted-foreground" />
                 <h2 className="text-[22px] font-bold">Belum ada foto</h2>
                 <p className="text-[15px] text-muted-foreground">Pilih atau tarik foto ke sini.</p>
@@ -362,7 +365,16 @@ export default function App() {
                 </Button>
               </div>
             )}
-            <canvas ref={canvasRef} hidden={!photo} className="max-h-full max-w-full rounded-lg object-contain" />
+            <div className="absolute inset-0 flex items-center justify-center" hidden={!photo} style={photo ? undefined : { display: 'none' }}>
+              <canvas ref={canvasRef} className="max-h-full max-w-full rounded-lg object-contain" />
+            </div>
+            {photo && (
+              <Button variant="secondary" size="icon" onClick={removeActive}
+                aria-label="Hapus foto ini" title="Hapus foto ini"
+                className="absolute top-2 right-2 bg-card/80 backdrop-blur-xl">
+                <Trash2 />
+              </Button>
+            )}
             {photo && (
               <Button variant="secondary" size="icon" {...holdCompare}
                 aria-label="Tahan untuk melihat foto asli" title="Tahan untuk melihat asli"
@@ -372,15 +384,13 @@ export default function App() {
             )}
           </div>
 
-          {photo && (
-            <div className="flex shrink-0 flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {photos.length > 1 && (
-                  <Button variant={bulk ? 'default' : 'secondary'} aria-pressed={bulk} onClick={() => setBulk(!bulk)}>
-                    <Layers />
-                    Edit Massal
-                  </Button>
-                )}
+          {photos.length > 1 && (
+            <div className="flex shrink-0 flex-col gap-1 lg:gap-2">
+              <div className="flex items-center gap-1 overflow-x-auto lg:gap-2 [&>*]:shrink-0 max-lg:[&>*]:px-3">
+                <Button variant={bulk ? 'default' : 'secondary'} aria-pressed={bulk} onClick={() => setBulk(!bulk)}>
+                  <Layers />
+                  Edit Massal
+                </Button>
                 {bulk && (
                   <>
                     <Button variant="ghost" onClick={() => setChecked(new Set(photos.map((p) => p.id)))}>
@@ -396,10 +406,6 @@ export default function App() {
                     </Button>
                   </>
                 )}
-                <Button variant="ghost" size="icon" className="ml-auto" onClick={removeActive}
-                  aria-label="Hapus foto ini" title="Hapus foto ini">
-                  <Trash2 />
-                </Button>
               </div>
 
               <nav aria-label="Daftar foto" className="relative flex gap-2 overflow-x-auto p-1">
@@ -408,13 +414,13 @@ export default function App() {
                   const isChecked = isActive || checked.has(item.id)
                   const filmName = item.lut ? lutLabel(item.lut) : PRESETS.find((p) => p.id === item.settings.id).name
                   return (
-                    <div key={item.id} className="relative w-20 shrink-0">
+                    <div key={item.id} className="relative w-16 shrink-0 lg:w-20">
                       <button onClick={() => setActiveId(item.id)} aria-current={isActive} title={item.file.name}
                         className="block w-full cursor-pointer">
                         <span className={cn('block aspect-square overflow-hidden rounded-lg bg-muted', isActive && 'ring-3 ring-primary')}>
                           {item.thumb && <img src={item.thumb} alt={item.file.name} className="size-full object-cover" />}
                         </span>
-                        <span title={filmName} className="mt-1 line-clamp-2 break-words text-[11px] leading-tight text-muted-foreground">{filmName}</span>
+                        <span title={filmName} className="mt-1 hidden lg:line-clamp-2 break-words text-[11px] leading-tight text-muted-foreground">{filmName}</span>
                       </button>
                       {bulk && (
                         <button role="checkbox" aria-checked={isChecked} disabled={isActive}
@@ -433,15 +439,17 @@ export default function App() {
         </main>
 
         {/* inspector: samping di layar lebar, bawah di ponsel */}
-        <aside className="relative border-t border-border bg-card p-4 lg:w-[340px] lg:overflow-y-auto lg:border-l lg:border-t-0">
+        <aside className="relative h-[36dvh] shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-4 pb-4 lg:h-auto lg:w-[340px] lg:border-l lg:border-t-0">
           <Tabs defaultValue="film">
-            <TabsList>
-              <TabsTrigger value="film">Film</TabsTrigger>
-              <TabsTrigger value="adjust">Atur</TabsTrigger>
-            </TabsList>
+            <div className="sticky top-0 z-10 bg-card py-2 lg:py-4">
+              <TabsList>
+                <TabsTrigger value="film">Film</TabsTrigger>
+                <TabsTrigger value="adjust">Atur</TabsTrigger>
+              </TabsList>
+            </div>
 
-            <TabsContent value="film" className="pt-4">
-              <div className="grid grid-cols-3 gap-3">
+            <TabsContent value="film">
+              <div className="flex gap-3 overflow-x-auto p-1 lg:grid lg:grid-cols-3 lg:overflow-visible lg:p-0 [&>*]:w-20 [&>*]:shrink-0 lg:[&>*]:w-auto">
                 {PRESETS.map((item) => {
                   const selected = !lut && settings.id === item.id
                   return (
@@ -461,7 +469,7 @@ export default function App() {
               {savedLuts.length > 0 && (
                 <>
                   <h2 className="mt-5 mb-2 text-[13px] font-semibold text-muted-foreground">LUT Saya</h2>
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="flex gap-3 overflow-x-auto p-1 lg:grid lg:grid-cols-3 lg:overflow-visible lg:p-0 [&>*]:w-20 [&>*]:shrink-0 lg:[&>*]:w-auto">
                     {savedLuts.map((item) => {
                       const selected = lut?.name === item.name
                       const thumb = thumbs[`lut:${item.name}`]
@@ -510,7 +518,7 @@ export default function App() {
               </Button>
             </TabsContent>
 
-            <TabsContent value="adjust" className="pt-4">
+            <TabsContent value="adjust">
               {SLIDERS.map(([key, label, min, max]) => (
                 <div key={key}>
                   <div className="flex justify-between text-[15px]">
