@@ -11,6 +11,7 @@ import { Slider } from '@/components/ui/slider'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
+import { FilmRoll } from '@/components/FilmRoll'
 
 const SLIDERS = [
   ['intensity', 'Kekuatan', 0, 1],
@@ -68,6 +69,7 @@ export default function App() {
   const [thumbs, setThumbs] = useState({})
   const [savedLuts, setSavedLuts] = useState([])
   const [reference, setReference] = useState(null) // { file, url }
+  const [param, setParam] = useState('intensity') // slider yang tampil di ponsel
 
   // muat LUT yang tersimpan saat aplikasi dibuka
   useEffect(() => {
@@ -439,7 +441,7 @@ export default function App() {
         </main>
 
         {/* inspector: samping di layar lebar, bawah di ponsel */}
-        <aside className="relative h-[36dvh] shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-4 pb-4 lg:h-auto lg:w-[340px] lg:border-l lg:border-t-0">
+        <aside className="relative h-[36dvh] min-h-64 shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-4 pb-4 lg:h-auto lg:min-h-0 lg:w-[340px] lg:border-l lg:border-t-0">
           <Tabs defaultValue="film">
             <div className="sticky top-0 z-10 bg-card py-2 lg:py-4">
               <TabsList>
@@ -457,7 +459,9 @@ export default function App() {
                       className="group flex cursor-pointer flex-col items-center gap-1 outline-none">
                       <span className={cn('block aspect-square w-full overflow-hidden rounded-xl bg-muted ring-offset-2 ring-offset-card group-focus-visible:ring-3 group-focus-visible:ring-primary/60',
                         selected && 'ring-3 ring-primary')}>
-                        {thumbs[item.id] && <img src={thumbs[item.id]} alt="" className="size-full object-cover" />}
+                        {thumbs[item.id]
+                          ? <img src={thumbs[item.id]} alt="" className="size-full object-cover" />
+                          : <FilmRoll id={item.id} />}
                       </span>
                       <span className={cn('text-center text-[11px] leading-tight', selected ? 'font-semibold text-primary' : 'text-muted-foreground')}>
                         {item.name}
@@ -479,7 +483,7 @@ export default function App() {
                             className="group flex w-full cursor-pointer flex-col items-center gap-1 outline-none">
                             <span className={cn('block aspect-square w-full overflow-hidden rounded-xl bg-muted ring-offset-2 ring-offset-card group-focus-visible:ring-3 group-focus-visible:ring-primary/60',
                               selected && 'ring-3 ring-primary')}>
-                              {thumb && <img src={thumb} alt="" className="size-full object-cover" />}
+                              {thumb ? <img src={thumb} alt="" className="size-full object-cover" /> : <FilmRoll id="lut" />}
                             </span>
                             <span className={cn('line-clamp-2 w-full break-words text-center text-[11px] leading-tight', selected ? 'font-semibold text-primary' : 'text-muted-foreground')}>
                               {lutLabel(item)}
@@ -519,8 +523,20 @@ export default function App() {
             </TabsContent>
 
             <TabsContent value="adjust">
+              {/* ponsel: pilih satu pengaturan, jadi tidak perlu scroll */}
+              <div className="flex gap-2 overflow-x-auto py-1 lg:hidden">
+                {SLIDERS.map(([key, label]) => (
+                  <Button key={key} variant={param === key ? 'default' : 'secondary'} aria-pressed={param === key}
+                    className="shrink-0 px-4" onClick={() => setParam(key)}>
+                    {label}
+                    {settings[key] !== (key === 'intensity' ? 1 : preset[key]) && (
+                      <span className="size-1.5 rounded-full bg-current" />
+                    )}
+                  </Button>
+                ))}
+              </div>
               {SLIDERS.map(([key, label, min, max]) => (
-                <div key={key}>
+                <div key={key} className={cn('max-lg:mt-2', param !== key && 'max-lg:hidden')}>
                   <div className="flex justify-between text-[15px]">
                     <span>{label}</span>
                     <span className="tabular-nums text-muted-foreground">{settings[key].toFixed(2)}</span>
