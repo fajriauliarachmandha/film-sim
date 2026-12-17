@@ -3,11 +3,16 @@ import { PRESETS } from './presets.js'
 import { parseCube, toCube } from './cube.js'
 import { imageToLut } from './imageToLut.js'
 import { createRenderer } from './renderer.js'
-import { Check, Copy, Download, Eye, FileUp, ImagePlus, Layers, RotateCcw, Trash2, WandSparkles, X } from 'lucide-react'
+import { Check, Copy, Download, BookmarkPlus, FileUp, ImagePlus, Layers, RotateCcw, RotateCw, SquareSplitHorizontal, Trash2, WandSparkles, X } from 'lucide-react'
 import { zip } from 'fflate'
-import { deleteLut, getLuts, saveLut } from '@/lib/lutStore'
+import { deleteLut, deleteRecipe, getLuts, getRecipes, saveLut, saveRecipe } from '@/lib/lutStore'
+import { applyGeometry, NO_GEOMETRY, RATIOS } from '@/lib/geometry'
+import { compose, FRAMES, photoDate } from '@/lib/compose'
+import { fileToLogo, loadImage, mergeInfo, NO_INFO, readInfo } from '@/lib/meta'
+import { Input } from '@/components/ui/input'
+import { Params } from '@/components/Params'
+import { CurveEditor } from '@/components/CurveEditor'
 import { Button } from '@/components/ui/button'
-import { Slider } from '@/components/ui/slider'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
@@ -23,12 +28,26 @@ const SLIDERS = [
   ['fade', 'Fade', 0, 0.25],
   ['grain', 'Grain', 0, 1],
   ['vignette', 'Vignette', 0, 1],
+  ['halation', 'Halation', 0, 1],
+  ['leak', 'Light leak', 0, 1],
 ]
 
+const COLORS = [['Merah', '#ff453a'], ['Jingga', '#ff9f0a'], ['Kuning', '#ffd60a'], ['Hijau', '#30d158'],
+  ['Toska', '#40c8e0'], ['Biru', '#0a84ff'], ['Ungu', '#bf5af2'], ['Magenta', '#ff375f']]
+
 const settingsFrom = (preset) => ({ ...preset, intensity: 1 })
+// bingkai dan cap tanggal tetap saat ganti film
+const keepStyle = (next, { frame, stamp, info }) => ({ ...next, frame, stamp, info })
+
+const INFO_FIELDS = [['model', 'Nama pabrikan dan model', 'PENTAX WG-1000'], ['focal', 'Focal length', '5mm'],
+  ['aperture', 'Aperture', 'f/3.5'], ['shutter', 'Shutter speed', '1/500s'], ['iso', 'ISO', 'ISO100']]
+
+const storedLogo = () => {
+  try { return localStorage.getItem('film-sim-logo') } catch { return null }
+}
 
 const ORIGINAL = settingsFrom(PRESETS[0])
-const NO_EDIT = { settings: ORIGINAL, lut: null }
+const NO_EDIT = { settings: ORIGINAL, lut: null, geom: NO_GEOMETRY }
 
 // crypto.randomUUID tidak ada di http selain localhost (misalnya tes di HP lewat IP)
 let lastId = 0
@@ -55,21 +74,33 @@ async function makeThumb(file) {
 
 export default function App() {
   const canvasRef = useRef(null)
-  const rendererRef = useRef(null)
+  const beforeRef = useRef(null)
+  const engine = useRef(null) // { canvas, renderer } WebGL untuk pratinjau
+  const drag = useRef(null)
   const [photos, setPhotos] = useState([])
   const [activeId, setActiveId] = useState(null)
   const [draft, setDraft] = useState(NO_EDIT) // dipakai saat belum ada foto
   const [bulk, setBulk] = useState(false)
   const [checked, setChecked] = useState(() => new Set())
   const [bitmap, setBitmap] = useState(null)
-  const [compare, setCompare] = useState(false)
+  const [split, setSplit] = useState(false)
+  const [position, setPosition] = useState(50)
+  const [tab, setTab] = useState('film')
+  const [colorIndex, setColorIndex] = useState(0)
+  const [colorMode, setColorMode] = useState('hsl')
+  const [recipes, setRecipes] = useState([])
+  const [source, setSource] = useState(null) // foto setelah crop
+  const [date, setDate] = useState('')
+  const [exif, setExif] = useState(NO_INFO)
+  const [logoUrl, setLogoUrl] = useState(storedLogo)
+  const [logo, setLogo] = useState(null)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
 
   const [thumbs, setThumbs] = useState({})
   const [savedLuts, setSavedLuts] = useState([])
   const [reference, setReference] = useState(null) // { file, url }
-  const [param, setParam] = useState('intensity') // slider yang tampil di ponsel
+
 
   // muat LUT yang tersimpan saat aplikasi dibuka
   useEffect(() => {
@@ -78,11 +109,12 @@ export default function App() {
 
   const active = photos.find((p) => p.id === activeId)
   const photo = active?.file
-  const { settings, lut } = active ?? draft
+  const { settings, lut, geom } = active ?? draft
+  const comparing = split && !!photo && tab !== 'crop'
   // foto yang terkena perubahan
   const targets = photos.filter((p) => p.id === activeId || (bulk && checked.has(p.id)))
   const preset = PRESETS.find((p) => p.id === settings.id)
-  const changed = SLIDERS.some(([key]) => settings[key] !== (key === 'intensity' ? 1 : preset[key]))
+  const changed = JSON.stringify(settings) !== JSON.stringify(keepStyle(settingsFrom(preset), settings))
 
   // thumbnail tiap film memakai foto yang sedang dibuka
   useEffect(() => {
@@ -110,6 +142,10 @@ export default function App() {
     }
   }, [bitmap, savedLuts])
 
+  useEffect(() => {
+    getRecipes().then(setRecipes).catch(() => setError('Gagal membaca resep.'))
+  }, [])
+
   // muat foto aktif
   useEffect(() => {
     if (!photo) return
@@ -120,24 +156,50 @@ export default function App() {
     return () => { cancelled = true }
   }, [photo])
 
-  // gambar ulang preview
   useEffect(() => {
-    if (!bitmap) return
+    if (!photo) return
+    let cancelled = false
+    setExif(NO_INFO)
+    Promise.all([photoDate(photo), readInfo(photo)]).then(([d, info]) => {
+      if (cancelled) return
+      setDate(d)
+      setExif(info)
+    })
+    return () => { cancelled = true }
+  }, [photo])
+
+  useEffect(() => {
+    if (!logoUrl) return setLogo(null)
+    loadImage(logoUrl).then(setLogo).catch(() => setLogo(null))
+  }, [logoUrl])
+
+  // crop dan putar hanya dihitung ulang kalau foto atau potongannya berubah
+  useEffect(() => {
+    setSource(bitmap ? applyGeometry(bitmap, geom, 1600) : null)
+  }, [bitmap, geom])
+
+  // gambar ulang pratinjau
+  useEffect(() => {
+    if (!source) return
     try {
-      rendererRef.current ??= createRenderer(canvasRef.current)
-      const renderer = rendererRef.current
-      renderer.setImage(bitmap, 1600)
+      if (!engine.current) {
+        const canvas = document.createElement('canvas')
+        engine.current = { canvas, renderer: createRenderer(canvas) }
+      }
+      const { canvas, renderer } = engine.current
+      renderer.setImage(source)
+      renderer.setLut(lut)
+      renderer.render(settings)
+      compose(canvasRef.current, canvas, settings, date, mergeInfo(exif, settings.info), logo)
     } catch (e) {
       setError(e.message)
     }
-  }, [bitmap])
+  }, [source, settings, lut, date, exif, logo])
 
+  // lapisan "sebelum" untuk perbandingan
   useEffect(() => {
-    const renderer = rendererRef.current
-    if (!renderer || !bitmap) return
-    renderer.setLut(compare ? null : lut)
-    renderer.render(compare ? ORIGINAL : settings)
-  }, [bitmap, settings, lut, compare])
+    if (source && comparing) compose(beforeRef.current, source, { frame: settings.frame }, date, mergeInfo(exif, settings.info), logo)
+  }, [source, comparing, settings.frame, settings.info, exif, logo])
 
   // ubah foto aktif, atau semua foto yang dicentang saat edit massal
   function applyEdit(change) {
@@ -149,7 +211,7 @@ export default function App() {
   function addPhotos(fileList) {
     const items = [...fileList]
       .filter((f) => f.type.startsWith('image/'))
-      .map((file) => ({ id: ++lastId, file, settings, lut }))
+      .map((file) => ({ id: ++lastId, file, settings, lut, geom: NO_GEOMETRY }))
     if (!items.length) return
     setError('')
     setPhotos((list) => [...list, ...items])
@@ -180,7 +242,7 @@ export default function App() {
   }
 
   function copyToTargets() {
-    applyEdit(() => ({ settings, lut }))
+    applyEdit(() => ({ settings, lut, geom }))
   }
 
   function removeActive() {
@@ -216,7 +278,7 @@ export default function App() {
   }
 
   function chooseLut(item) {
-    applyEdit(() => ({ lut: item, settings: ORIGINAL }))
+    applyEdit((e) => ({ lut: item, settings: keepStyle(ORIGINAL, e.settings) }))
   }
 
   // bebaskan memori pratinjau saat referensi diganti atau ditutup
@@ -267,8 +329,77 @@ export default function App() {
   }
 
   function choosePreset(preset) {
-    applyEdit(() => ({ lut: null, settings: settingsFrom(preset) }))
+    applyEdit((e) => ({ lut: null, settings: keepStyle(settingsFrom(preset), e.settings) }))
   }
+
+  const setSetting = (key, value) => applyEdit((e) => ({ settings: { ...e.settings, [key]: value } }))
+  const setGeom = (change) => applyEdit((e) => ({ geom: { ...e.geom, ...change } }))
+  const setHsl = (channel, value) => applyEdit((e) => ({
+    settings: {
+      ...e.settings,
+      hsl: e.settings.hsl.map((c, i) => (i === colorIndex ? c.map((v, k) => (k === channel ? value : v)) : c)),
+    },
+  }))
+
+  async function changeLogo(event) {
+    const file = event.target.files[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      const url = await fileToLogo(file)
+      setLogoUrl(url)
+      localStorage.setItem('film-sim-logo', url)
+    } catch {
+      setError('Logo gagal dibuka atau disimpan.')
+    }
+  }
+
+  function removeLogo() {
+    setLogoUrl(null)
+    try { localStorage.removeItem('film-sim-logo') } catch { /* abaikan */ }
+  }
+
+  async function storeRecipe() {
+    const name = window.prompt('Nama resep:')?.trim()
+    if (!name) return
+    if (recipes.some((r) => r.name === name) && !window.confirm(`Timpa resep "${name}"?`)) return
+    const recipe = { name, settings: { ...settings, info: NO_INFO }, lut }
+    try {
+      await saveRecipe(recipe)
+      setRecipes((list) => [...list.filter((r) => r.name !== name), recipe])
+    } catch {
+      setError('Gagal menyimpan resep.')
+    }
+  }
+
+  async function removeRecipe(name) {
+    if (!window.confirm(`Hapus resep "${name}"?`)) return
+    try {
+      await deleteRecipe(name)
+      setRecipes((list) => list.filter((r) => r.name !== name))
+    } catch {
+      setError('Gagal menghapus resep.')
+    }
+  }
+
+  // geser foto langsung di pratinjau saat tab Potong
+  const panHandlers = tab === 'crop' && photo ? {
+    onPointerDown: (e) => {
+      drag.current = { px: e.clientX, py: e.clientY, x: geom.x, y: geom.y }
+      e.currentTarget.setPointerCapture(e.pointerId)
+    },
+    onPointerMove: (e) => {
+      const d = drag.current
+      if (!d) return
+      const clamp = (v) => Math.min(1, Math.max(-1, v))
+      setGeom({
+        x: clamp(d.x - ((e.clientX - d.px) / e.currentTarget.clientWidth) * 3),
+        y: clamp(d.y - ((e.clientY - d.py) / e.currentTarget.clientHeight) * 3),
+      })
+    },
+    onPointerUp: () => (drag.current = null),
+    onPointerCancel: () => (drag.current = null),
+  } : {}
 
   // tiap foto memakai editannya sendiri; lebih dari satu dijadikan ZIP
   async function exportPhotos(items) {
@@ -282,12 +413,15 @@ export default function App() {
         setBusy(`${i + 1}/${items.length}`)
         try {
           const image = await createImageBitmap(item.file, { imageOrientation: 'from-image' })
-          renderer.setImage(image)
+          renderer.setImage(applyGeometry(image, item.geom))
           renderer.setLut(item.lut)
           renderer.render(item.settings)
           image.close()
 
-          const blob = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.95))
+          const output = document.createElement('canvas')
+          compose(output, canvas, item.settings, await photoDate(item.file),
+            mergeInfo(await readInfo(item.file), item.settings.info), logo)
+          const blob = await new Promise((done) => output.toBlob(done, 'image/jpeg', 0.95))
           const base = `${item.file.name.replace(/\.\w+$/, '')}-${item.lut ? lutLabel(item.lut) : item.settings.id}`
           let name = `${base}.jpg`
           for (let n = 2; files[name]; n++) name = `${base}-${n}.jpg`
@@ -317,17 +451,6 @@ export default function App() {
   }
 
   const picker = (e) => { addPhotos(e.target.files); e.target.value = '' }
-  const holdCompare = {
-    onPointerDown: () => setCompare(true),
-    onPointerUp: () => setCompare(false),
-    onPointerLeave: () => setCompare(false),
-    onPointerCancel: () => setCompare(false),
-    onKeyDown: (e) => (e.key === ' ' || e.key === 'Enter') && setCompare(true),
-    onKeyUp: () => setCompare(false),
-    onBlur: () => setCompare(false),
-    onContextMenu: (e) => e.preventDefault(),
-  }
-
   return (
     <div
       className="flex h-dvh flex-col overflow-hidden"
@@ -367,8 +490,23 @@ export default function App() {
                 </Button>
               </div>
             )}
-            <div className="absolute inset-0 flex items-center justify-center" hidden={!photo} style={photo ? undefined : { display: 'none' }}>
-              <canvas ref={canvasRef} className="max-h-full max-w-full rounded-lg object-contain" />
+            <div {...panHandlers} style={photo ? undefined : { display: 'none' }}
+              className={cn('absolute inset-0', tab === 'crop' && 'cursor-move touch-none')}>
+              <canvas ref={canvasRef} className="absolute inset-0 size-full object-contain" />
+              {comparing && (
+                <>
+                  <canvas ref={beforeRef} className="absolute inset-0 size-full object-contain"
+                    style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }} />
+                  <div className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow" style={{ left: `${position}%` }}>
+                    <span className="absolute top-1/2 left-1/2 flex size-9 -translate-1/2 items-center justify-center rounded-full bg-white text-black shadow">
+                      <SquareSplitHorizontal className="size-5" />
+                    </span>
+                  </div>
+                  <input type="range" min="0" max="100" value={position} aria-label="Geser sebelum dan sesudah"
+                    onChange={(e) => setPosition(Number(e.target.value))}
+                    className="absolute inset-0 size-full cursor-ew-resize touch-none opacity-0" />
+                </>
+              )}
             </div>
             {photo && (
               <Button variant="secondary" size="icon" onClick={removeActive}
@@ -377,11 +515,11 @@ export default function App() {
                 <Trash2 />
               </Button>
             )}
-            {photo && (
-              <Button variant="secondary" size="icon" {...holdCompare}
-                aria-label="Tahan untuk melihat foto asli" title="Tahan untuk melihat asli"
-                className="absolute bottom-2 right-2 touch-none bg-card/80 backdrop-blur-xl">
-                <Eye />
+            {photo && tab !== 'crop' && (
+              <Button variant={split ? 'default' : 'secondary'} size="icon" onClick={() => setSplit(!split)}
+                aria-pressed={split} aria-label="Bandingkan sebelum dan sesudah" title="Bandingkan sebelum dan sesudah"
+                className="absolute right-2 bottom-2">
+                <SquareSplitHorizontal />
               </Button>
             )}
           </div>
@@ -441,16 +579,20 @@ export default function App() {
         </main>
 
         {/* inspector: samping di layar lebar, bawah di ponsel */}
-        <aside className="relative h-[36dvh] min-h-64 shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-4 pb-4 lg:h-auto lg:min-h-0 lg:w-[340px] lg:border-l lg:border-t-0">
-          <Tabs defaultValue="film">
+        <aside className={cn('relative min-h-64 shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-4 pb-4 lg:h-auto lg:min-h-0 lg:w-[340px] lg:border-l lg:border-t-0',
+          tab === 'color' || tab === 'crop' || (tab === 'style' && settings.frame === 'info') ? 'h-[48dvh]' : 'h-[36dvh]')}>
+          <Tabs value={tab} onValueChange={setTab}>
             <div className="sticky top-0 z-10 bg-card py-2 lg:py-4">
               <TabsList>
                 <TabsTrigger value="film">Film</TabsTrigger>
                 <TabsTrigger value="adjust">Atur</TabsTrigger>
+                <TabsTrigger value="color">Warna</TabsTrigger>
+                <TabsTrigger value="crop">Potong</TabsTrigger>
+                <TabsTrigger value="style">Gaya</TabsTrigger>
               </TabsList>
             </div>
 
-            <TabsContent value="film">
+            <TabsContent value="film" className="pt-1">
               <div className="flex gap-3 overflow-x-auto p-1 lg:grid lg:grid-cols-3 lg:overflow-visible lg:p-0 [&>*]:w-20 [&>*]:shrink-0 lg:[&>*]:w-auto">
                 {PRESETS.map((item) => {
                   const selected = !lut && settings.id === item.id
@@ -470,6 +612,29 @@ export default function App() {
                   )
                 })}
               </div>
+              {recipes.length > 0 && (
+                <>
+                  <h2 className="mt-5 mb-2 text-[13px] font-semibold text-muted-foreground">Resep Saya</h2>
+                  <div className="flex flex-wrap gap-2">
+                    {recipes.map((recipe) => (
+                      <div key={recipe.name} className="flex max-w-full items-center rounded-full bg-muted">
+                        <button onClick={() => applyEdit((e) => ({ settings: { ...recipe.settings, info: e.settings.info }, lut: recipe.lut }))}
+                          className="h-11 min-w-0 cursor-pointer truncate pr-2 pl-4 text-[15px] font-semibold text-primary">
+                          {recipe.name}
+                        </button>
+                        <button onClick={() => removeRecipe(recipe.name)} aria-label={`Hapus resep ${recipe.name}`}
+                          className="flex size-11 shrink-0 cursor-pointer items-center justify-center text-muted-foreground">
+                          <X className="size-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+              <Button variant="secondary" className="mt-4 w-full" onClick={storeRecipe}>
+                <BookmarkPlus />
+                Simpan sebagai Resep
+              </Button>
               {savedLuts.length > 0 && (
                 <>
                   <h2 className="mt-5 mb-2 text-[13px] font-semibold text-muted-foreground">LUT Saya</h2>
@@ -523,33 +688,119 @@ export default function App() {
             </TabsContent>
 
             <TabsContent value="adjust">
-              {/* ponsel: pilih satu pengaturan, jadi tidak perlu scroll */}
-              <div className="flex gap-2 overflow-x-auto py-1 lg:hidden">
-                {SLIDERS.map(([key, label]) => (
-                  <Button key={key} variant={param === key ? 'default' : 'secondary'} aria-pressed={param === key}
-                    className="shrink-0 px-4" onClick={() => setParam(key)}>
-                    {label}
-                    {settings[key] !== (key === 'intensity' ? 1 : preset[key]) && (
-                      <span className="size-1.5 rounded-full bg-current" />
-                    )}
-                  </Button>
-                ))}
-              </div>
-              {SLIDERS.map(([key, label, min, max]) => (
-                <div key={key} className={cn('max-lg:mt-2', param !== key && 'max-lg:hidden')}>
-                  <div className="flex justify-between text-[15px]">
-                    <span>{label}</span>
-                    <span className="tabular-nums text-muted-foreground">{settings[key].toFixed(2)}</span>
-                  </div>
-                  <Slider aria-label={label} min={min} max={max} step={0.01} value={[settings[key]]}
-                    onValueChange={([value]) => applyEdit((e) => ({ settings: { ...e.settings, [key]: value } }))} />
-                </div>
-              ))}
+              <Params items={SLIDERS.map(([key, label, min, max]) => ({
+                key, label, min, max, value: settings[key], base: key === 'intensity' ? 1 : preset[key],
+                onChange: (v) => setSetting(key, v),
+              }))} />
               <Button variant="ghost" className="w-full" disabled={!changed}
-                onClick={() => applyEdit(() => ({ settings: settingsFrom(preset) }))}>
+                onClick={() => applyEdit((e) => ({ settings: keepStyle(settingsFrom(preset), e.settings) }))}>
                 <RotateCcw />
                 Atur Ulang
               </Button>
+            </TabsContent>
+
+            <TabsContent value="color">
+              <Tabs value={colorMode} onValueChange={setColorMode}>
+                <TabsList>
+                  <TabsTrigger value="hsl">HSL</TabsTrigger>
+                  <TabsTrigger value="curve">Tone Curve</TabsTrigger>
+                </TabsList>
+                <TabsContent value="hsl">
+                  <div className="flex gap-1 overflow-x-auto py-1 lg:justify-between">
+                    {COLORS.map(([name, color], i) => (
+                      <button key={name} aria-label={name} title={name} aria-pressed={i === colorIndex}
+                        onClick={() => setColorIndex(i)}
+                        className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full lg:size-9">
+                        <span className={cn('size-7 rounded-full', i === colorIndex && 'ring-3 ring-foreground ring-offset-2 ring-offset-card')}
+                          style={{ background: color }} />
+                      </button>
+                    ))}
+                  </div>
+                  <Params items={['Hue', 'Saturasi', 'Terang'].map((label, k) => ({
+                    key: label, label, min: -1, max: 1, base: 0,
+                    value: settings.hsl[colorIndex][k], onChange: (v) => setHsl(k, v),
+                  }))} />
+                </TabsContent>
+                <TabsContent value="curve">
+                  <CurveEditor value={settings.curve} onChange={(v) => setSetting('curve', v)} />
+                  <Button variant="ghost" className="w-full" onClick={() => setSetting('curve', ORIGINAL.curve)}>
+                    <RotateCcw />
+                    Luruskan Kurva
+                  </Button>
+                </TabsContent>
+              </Tabs>
+            </TabsContent>
+
+            <TabsContent value="crop">
+              <div className="flex gap-2 overflow-x-auto py-1 lg:flex-wrap">
+                <Button variant="secondary" className="shrink-0 px-4" onClick={() => setGeom({ turns: (geom.turns + 1) % 4 })}>
+                  <RotateCw />
+                  Putar
+                </Button>
+                {Object.keys(RATIOS).map((ratio) => (
+                  <Button key={ratio} variant={geom.ratio === ratio ? 'default' : 'secondary'}
+                    aria-pressed={geom.ratio === ratio} className="shrink-0 px-4" onClick={() => setGeom({ ratio })}>
+                    {ratio === 'original' ? 'Asli' : ratio}
+                  </Button>
+                ))}
+              </div>
+              <Params items={[
+                { key: 'angle', label: 'Luruskan', min: -15, max: 15, step: 0.5, digits: 1 },
+                { key: 'zoom', label: 'Zoom', min: 1, max: 3 },
+                { key: 'x', label: 'Geser datar', min: -1, max: 1 },
+                { key: 'y', label: 'Geser tegak', min: -1, max: 1 },
+              ].map((item) => ({ ...item, value: geom[item.key], base: NO_GEOMETRY[item.key], onChange: (v) => setGeom({ [item.key]: v }) }))} />
+              <Button variant="ghost" className="w-full" onClick={() => applyEdit(() => ({ geom: NO_GEOMETRY }))}>
+                <RotateCcw />
+                Reset Potongan
+              </Button>
+            </TabsContent>
+
+            <TabsContent value="style">
+              <h2 className="mb-2 text-[13px] font-semibold text-muted-foreground">Bingkai</h2>
+              <div className="grid grid-cols-3 gap-2">
+                {FRAMES.map(([id, label]) => (
+                  <Button key={id} variant={settings.frame === id ? 'default' : 'secondary'} className="px-2"
+                    aria-pressed={settings.frame === id} onClick={() => setSetting('frame', id)}>
+                    {label}
+                  </Button>
+                ))}
+              </div>
+              {settings.frame === 'info' && (
+                <div className="mt-4 flex flex-col gap-2">
+                  <div className="flex items-center gap-2">
+                    <Button variant="secondary" className="flex-1" asChild>
+                      <label>
+                        {logoUrl && <img src={logoUrl} alt="" className="h-6 max-w-16 rounded bg-white object-contain" />}
+                        {logoUrl ? 'Ganti Logo' : 'Unggah Logo'}
+                        <input type="file" accept="image/*" className="sr-only" onChange={changeLogo} />
+                      </label>
+                    </Button>
+                    {logoUrl && (
+                      <Button variant="ghost" size="icon" onClick={removeLogo} aria-label="Hapus logo">
+                        <Trash2 />
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-[13px] text-muted-foreground">
+                    Data terisi otomatis dari EXIF. Isi kolom di bawah untuk menggantinya.
+                  </p>
+                  {INFO_FIELDS.map(([key, label, example]) => (
+                    <label key={key} className="text-[13px] text-muted-foreground">
+                      {label}
+                      <Input className="mt-1 text-foreground" value={settings.info[key]}
+                        placeholder={exif[key] || `contoh: ${example}`}
+                        onChange={(e) => setSetting('info', { ...settings.info, [key]: e.target.value })} />
+                    </label>
+                  ))}
+                </div>
+              )}
+              <label className="mt-4 flex min-h-11 cursor-pointer items-center justify-between text-[15px]">
+                <span>Cap tanggal {date && <span className="text-muted-foreground">({date})</span>}</span>
+                <input type="checkbox" role="switch" checked={settings.stamp} className="size-6 accent-primary"
+                  onChange={(e) => setSetting('stamp', e.target.checked)} />
+              </label>
+              <p className="text-[13px] text-muted-foreground">Halation dan light leak ada di tab Atur.</p>
             </TabsContent>
           </Tabs>
         </aside>

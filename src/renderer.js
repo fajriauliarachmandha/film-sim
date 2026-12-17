@@ -1,3 +1,5 @@
+import { curveTable } from './lib/curve.js'
+
 const VERTEX = `#version 300 es
 in vec2 p;
 out vec2 uv;
@@ -19,6 +21,43 @@ uniform float lutSize, useLut;
 uniform float exposure, contrast, saturation, temp, tint, fade, mono, grain, vignette, intensity;
 uniform vec3 shadow, highlight, mixer;
 uniform vec2 grainScale;
+uniform float halation, leak, lod, aspect;
+uniform sampler2D curve;
+uniform vec3 hsl[8];
+
+vec3 toHsv(vec3 c) {
+  vec4 p = mix(vec4(c.bg, -1.0, 2.0 / 3.0), vec4(c.gb, 0.0, -1.0 / 3.0), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+
+vec3 toRgb(vec3 c) {
+  vec3 p = abs(fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+  return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+}
+
+// atur hue/saturasi/terang hanya pada rentang warna tertentu
+vec3 applyHsl(vec3 c) {
+  float centers[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 275.0, 320.0, 360.0);
+  vec3 v = toHsv(c);
+  float h = v.x * 360.0;
+  vec3 adj = vec3(0.0);
+  for (int i = 0; i < 8; i++) {
+    if (h >= centers[i] && h < centers[i + 1]) {
+      float t = (h - centers[i]) / (centers[i + 1] - centers[i]);
+      adj = mix(hsl[i], hsl[(i + 1) % 8], t);
+    }
+  }
+  adj *= min(1.0, v.y * 4.0); // abu-abu tidak ikut berubah
+  v.x = fract(v.x + adj.x / 12.0);
+  v.y = clamp(v.y * (1.0 + adj.y), 0.0, 1.0);
+  return clamp(toRgb(v) + adj.z * 0.25, 0.0, 1.0);
+}
+
+float toneAt(float x) {
+  return texture(curve, vec2(x * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).r;
+}
 
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -52,6 +91,28 @@ void main() {
   }
 
   c = mix(original, c, intensity);
+  c = applyHsl(clamp(c, 0.0, 1.0));
+  c = vec3(toneAt(c.r), toneAt(c.g), toneAt(c.b));
+
+  // halation: pendar jingga di sekitar area sangat terang
+  if (halation > 0.0) {
+    float glow = 0.0;
+    vec2 radius = vec2(0.018 / aspect, 0.018) * max(1.0, aspect);
+    for (int i = 0; i < 24; i++) {
+      float a = float(i) * 2.39996;
+      vec2 offset = vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / 24.0) * radius;
+      float l = dot(textureLod(image, uv + offset, lod).rgb, vec3(0.2126, 0.7152, 0.0722));
+      glow += smoothstep(0.65, 1.0, l);
+    }
+    c = 1.0 - (1.0 - c) * (1.0 - clamp(vec3(1.0, 0.32, 0.08) * (glow / 24.0) * halation, 0.0, 1.0));
+  }
+
+  // light leak: bocoran cahaya dari tepi
+  if (leak > 0.0) {
+    vec3 light = vec3(1.0, 0.38, 0.08) * (1.0 - smoothstep(0.0, 0.75, length((uv - vec2(0.0, 0.3)) * vec2(1.6, 0.7))))
+      + vec3(0.9, 0.12, 0.2) * (1.0 - smoothstep(0.0, 0.55, length(uv - vec2(1.02, 0.0))));
+    c = 1.0 - (1.0 - c) * (1.0 - clamp(light * leak, 0.0, 1.0));
+  }
 
   float noise = hash(floor(uv * grainScale)) - 0.5;
   float midtone = 1.0 - abs(dot(c, vec3(0.333)) - 0.5);
@@ -105,10 +166,15 @@ export function createRenderer(canvas) {
 
   createTexture(0, gl.TEXTURE_2D)
   createTexture(1, gl.TEXTURE_3D)
+  createTexture(2, gl.TEXTURE_2D)
+  gl.uniform1i(loc('curve'), 2)
+  gl.activeTexture(gl.TEXTURE0)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
   gl.uniform1i(loc('image'), 0)
   gl.uniform1i(loc('lut'), 1)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   // isi awal 1 piksel agar sampler 3D selalu valid
+  gl.activeTexture(gl.TEXTURE1)
   gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 1, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(3))
 
   let lutSize = 0
@@ -129,6 +195,7 @@ export function createRenderer(canvas) {
       }
       gl.activeTexture(gl.TEXTURE0)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, source)
+      gl.generateMipmap(gl.TEXTURE_2D)
     },
 
     setLut(cube) {
@@ -142,13 +209,19 @@ export function createRenderer(canvas) {
     render(s) {
       gl.viewport(0, 0, canvas.width, canvas.height)
       for (const key of ['exposure', 'contrast', 'saturation', 'temp', 'tint', 'fade',
-        'mono', 'grain', 'vignette', 'intensity']) {
+        'mono', 'grain', 'vignette', 'intensity', 'halation', 'leak']) {
         gl.uniform1f(loc(key), s[key])
       }
       gl.uniform3fv(loc('shadow'), s.shadow)
       gl.uniform3fv(loc('highlight'), s.highlight)
       gl.uniform3fv(loc('mixer'), s.mix)
       gl.uniform1f(loc('lutSize'), lutSize)
+      gl.uniform3fv(loc('hsl'), s.hsl.flat())
+      gl.uniform1f(loc('aspect'), canvas.width / canvas.height)
+      gl.uniform1f(loc('lod'), Math.max(0, Math.log2(Math.max(canvas.width, canvas.height) / 250)))
+      gl.activeTexture(gl.TEXTURE2)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 256, 1, 0, gl.RED, gl.UNSIGNED_BYTE,
+        Uint8Array.from(curveTable(s.curve), (v) => Math.round(v * 255)))
       gl.uniform1f(loc('useLut'), lutSize ? 1 : 0)
       // ukuran grain relatif terhadap foto, jadi preview = hasil unduhan
       const k = 1800 / Math.max(canvas.width, canvas.height)
