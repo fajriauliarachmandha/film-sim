@@ -9,7 +9,7 @@ function drawInfo(ctx, { top, width, height }, info, logo) {
   const title = info.model
   const specs = [info.focal, info.aperture, info.shutter, info.iso].filter(Boolean).join('  ')
   const logoH = logo ? height * 0.52 : 0
-  const logoW = logo ? Math.min(height * 2, (logo.width / logo.height) * logoH) : 0
+  const logoW = logo ? Math.min(height * 2.6, (logo.width / logo.height) * logoH) : 0
   const gap = height * 0.22
   const font = (weight, size) => `${weight} ${size}px -apple-system, "Segoe UI", Roboto, sans-serif`
   const titleSize = height * 0.27

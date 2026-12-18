@@ -1,16 +1,23 @@
-import { useEffect, useRef, useState } from 'react'
-import { PRESETS } from './presets.js'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { GROUPS, PRESETS, TUNABLE } from './presets.js'
 import { parseCube, toCube } from './cube.js'
 import { imageToLut } from './imageToLut.js'
 import { createRenderer } from './renderer.js'
-import { Check, Copy, Download, BookmarkPlus, FileUp, ImagePlus, Layers, RotateCcw, RotateCw, SquareSplitHorizontal, Trash2, WandSparkles, X } from 'lucide-react'
+import { Check, Copy, Download, BookmarkPlus, FileUp, LayoutGrid, Redo2, Settings2, Share, Undo2, ImagePlus, Layers, RotateCcw, RotateCw, SquareSplitHorizontal, Trash2, WandSparkles, X } from 'lucide-react'
 import { zip } from 'fflate'
 import { deleteLut, deleteRecipe, getLuts, getRecipes, saveLut, saveRecipe } from '@/lib/lutStore'
 import { applyGeometry, NO_GEOMETRY, RATIOS } from '@/lib/geometry'
 import { compose, FRAMES, photoDate } from '@/lib/compose'
+import { detectLogo, LOGOS, pickLogo } from '@/lib/logos'
 import { fileToLogo, loadImage, mergeInfo, NO_INFO, readInfo } from '@/lib/meta'
 import { Input } from '@/components/ui/input'
 import { Params } from '@/components/Params'
+import { ExportDialog } from '@/components/ExportDialog'
+import { CollageDialog } from '@/components/CollageDialog'
+import { useHistory } from '@/lib/history'
+import { encode, loadOptions } from '@/lib/exportImage'
+import { parseRecipe, recipeToBlob } from '@/lib/recipeFile'
+import { drawCollage } from '@/lib/collage'
 import { CurveEditor } from '@/components/CurveEditor'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -30,14 +37,26 @@ const SLIDERS = [
   ['vignette', 'Vignette', 0, 1],
   ['halation', 'Halation', 0, 1],
   ['leak', 'Light leak', 0, 1],
+  ['leakX', 'Posisi datar', 0, 1],
+  ['leakY', 'Posisi tegak', 0, 1],
+  ['leakSize', 'Ukuran leak', 0.2, 1.2],
 ]
 
 const COLORS = [['Merah', '#ff453a'], ['Jingga', '#ff9f0a'], ['Kuning', '#ffd60a'], ['Hijau', '#30d158'],
   ['Toska', '#40c8e0'], ['Biru', '#0a84ff'], ['Ungu', '#bf5af2'], ['Magenta', '#ff375f']]
 
+const LEAK_COLORS = [['Jingga', [1, 0.38, 0.08]], ['Merah', [0.95, 0.12, 0.15]], ['Kuning', [1, 0.8, 0.15]],
+  ['Magenta', [0.9, 0.15, 0.55]], ['Biru', [0.2, 0.4, 1]], ['Putih', [1, 0.95, 0.85]]]
+const LEAK_SPOTS = [['Kiri', 0, 0.5], ['Kanan', 1, 0.5], ['Atas', 0.5, 0], ['Bawah', 0.5, 1],
+  ['Pojok kiri atas', 0, 0], ['Pojok kanan atas', 1, 0], ['Pojok kiri bawah', 0, 1], ['Pojok kanan bawah', 1, 1]]
+
+const loadOverrides = () => {
+  try { return JSON.parse(localStorage.getItem('film-sim-presets')) ?? {} } catch { return {} }
+}
+
 const settingsFrom = (preset) => ({ ...preset, intensity: 1 })
 // bingkai dan cap tanggal tetap saat ganti film
-const keepStyle = (next, { frame, stamp, info }) => ({ ...next, frame, stamp, info })
+const keepStyle = (next, { frame, stamp, info, logo }) => ({ ...next, frame, stamp, info, logo })
 
 const INFO_FIELDS = [['model', 'Nama pabrikan dan model', 'PENTAX WG-1000'], ['focal', 'Focal length', '5mm'],
   ['aperture', 'Aperture', 'f/3.5'], ['shutter', 'Shutter speed', '1/500s'], ['iso', 'ISO', 'ISO100']]
@@ -93,7 +112,7 @@ export default function App() {
   const [date, setDate] = useState('')
   const [exif, setExif] = useState(NO_INFO)
   const [logoUrl, setLogoUrl] = useState(storedLogo)
-  const [logo, setLogo] = useState(null)
+  const [logos, setLogos] = useState({}) // id -> gambar yang sudah dimuat
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
 
@@ -107,13 +126,20 @@ export default function App() {
     getLuts().then(setSavedLuts).catch(() => setError('Gagal membaca LUT tersimpan.'))
   }, [])
 
+  const history = useHistory()
+  const [options, setOptions] = useState(loadOptions)
+  const [showOptions, setShowOptions] = useState(false)
+  const [collage, setCollage] = useState() // undefined = tertutup, null = memproses
   const active = photos.find((p) => p.id === activeId)
   const photo = active?.file
   const { settings, lut, geom } = active ?? draft
   const comparing = split && !!photo && tab !== 'crop'
   // foto yang terkena perubahan
   const targets = photos.filter((p) => p.id === activeId || (bulk && checked.has(p.id)))
-  const preset = PRESETS.find((p) => p.id === settings.id)
+  // preset bawaan yang sudah disetel ulang pengguna menimpa nilai aslinya
+  const [overrides, setOverrides] = useState(loadOverrides)
+  const presets = useMemo(() => PRESETS.map((p) => (overrides[p.id] ? { ...p, ...overrides[p.id] } : p)), [overrides])
+  const preset = presets.find((p) => p.id === settings.id)
   const changed = JSON.stringify(settings) !== JSON.stringify(keepStyle(settingsFrom(preset), settings))
 
   // thumbnail tiap film memakai foto yang sedang dibuka
@@ -125,7 +151,7 @@ export default function App() {
       renderer = createRenderer(canvas)
       renderer.setImage(bitmap, 180)
       const result = {}
-      for (const item of PRESETS) {
+      for (const item of presets) {
         renderer.render({ ...settingsFrom(item), grain: 0 })
         result[item.id] = canvas.toDataURL('image/jpeg', 0.8)
       }
@@ -140,7 +166,7 @@ export default function App() {
     } finally {
       renderer?.dispose()
     }
-  }, [bitmap, savedLuts])
+  }, [bitmap, savedLuts, presets])
 
   useEffect(() => {
     getRecipes().then(setRecipes).catch(() => setError('Gagal membaca resep.'))
@@ -168,9 +194,13 @@ export default function App() {
     return () => { cancelled = true }
   }, [photo])
 
+  // muat semua logo sekali; logo unggahan sendiri memakai id 'custom'
   useEffect(() => {
-    if (!logoUrl) return setLogo(null)
-    loadImage(logoUrl).then(setLogo).catch(() => setLogo(null))
+    let cancelled = false
+    const list = logoUrl ? [...LOGOS, { id: 'custom', url: logoUrl }] : LOGOS
+    Promise.all(list.map(({ id, url }) => loadImage(url).then((image) => [id, image]).catch(() => null)))
+      .then((loaded) => !cancelled && setLogos(Object.fromEntries(loaded.filter(Boolean))))
+    return () => { cancelled = true }
   }, [logoUrl])
 
   // crop dan putar hanya dihitung ulang kalau foto atau potongannya berubah
@@ -190,19 +220,53 @@ export default function App() {
       renderer.setImage(source)
       renderer.setLut(lut)
       renderer.render(settings)
-      compose(canvasRef.current, canvas, settings, date, mergeInfo(exif, settings.info), logo)
+      const info = mergeInfo(exif, settings.info)
+      compose(canvasRef.current, canvas, settings, date, info, pickLogo(logos, settings.logo, info.model))
     } catch (e) {
       setError(e.message)
     }
-  }, [source, settings, lut, date, exif, logo])
+  }, [source, settings, lut, date, exif, logos])
 
   // lapisan "sebelum" untuk perbandingan
   useEffect(() => {
-    if (source && comparing) compose(beforeRef.current, source, { frame: settings.frame }, date, mergeInfo(exif, settings.info), logo)
-  }, [source, comparing, settings.frame, settings.info, exif, logo])
+    if (!source || !comparing) return
+    const info = mergeInfo(exif, settings.info)
+    compose(beforeRef.current, source, { frame: settings.frame }, date, info, pickLogo(logos, settings.logo, info.model))
+  }, [source, comparing, settings.frame, settings.info, settings.logo, exif, logos])
+
+  // Ctrl/Cmd+Z untuk undo, tambah Shift untuk redo
+  useEffect(() => {
+    function onKey(e) {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z' || e.target.matches('input[type=text], input:not([type])')) return
+      e.preventDefault()
+      if (e.shiftKey) redo()
+      else undo()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  function changeOptions(next) {
+    setOptions(next)
+    try { localStorage.setItem('film-sim-export', JSON.stringify(next)) } catch { /* abaikan */ }
+  }
 
   // ubah foto aktif, atau semua foto yang dicentang saat edit massal
+  const snapshot = () => ({
+    draft,
+    edits: new Map(photos.map(({ id, settings, lut, geom }) => [id, { settings, lut, geom }])),
+  })
+
+  function restore(state) {
+    setDraft(state.draft)
+    setPhotos((list) => list.map((p) => ({ ...p, ...state.edits.get(p.id) })))
+  }
+
+  const undo = () => history.step('past', snapshot(), restore)
+  const redo = () => history.step('future', snapshot(), restore)
+
   function applyEdit(change) {
+    history.record(snapshot())
     const ids = new Set(targets.map((p) => p.id))
     setDraft((d) => ({ ...d, ...change(d) }))
     setPhotos((list) => list.map((p) => (ids.has(p.id) ? { ...p, ...change(p) } : p)))
@@ -328,6 +392,23 @@ export default function App() {
     }
   }
 
+  function changeOverrides(next) {
+    setOverrides(next)
+    try { localStorage.setItem('film-sim-presets', JSON.stringify(next)) } catch { /* abaikan */ }
+  }
+
+  // simpan setelan sekarang sebagai versi baru dari preset yang sedang dipakai
+  function savePreset() {
+    changeOverrides({ ...overrides, [settings.id]: Object.fromEntries(TUNABLE.map((key) => [key, settings[key]])) })
+  }
+
+  function resetPreset() {
+    const { [settings.id]: _, ...rest } = overrides
+    changeOverrides(rest)
+    const original = PRESETS.find((p) => p.id === settings.id)
+    applyEdit((e) => ({ settings: keepStyle(settingsFrom(original), e.settings) }))
+  }
+
   function choosePreset(preset) {
     applyEdit((e) => ({ lut: null, settings: keepStyle(settingsFrom(preset), e.settings) }))
   }
@@ -348,6 +429,7 @@ export default function App() {
     try {
       const url = await fileToLogo(file)
       setLogoUrl(url)
+      setSetting('logo', 'custom')
       localStorage.setItem('film-sim-logo', url)
     } catch {
       setError('Logo gagal dibuka atau disimpan.')
@@ -356,6 +438,7 @@ export default function App() {
 
   function removeLogo() {
     setLogoUrl(null)
+    setSetting('logo', 'auto')
     try { localStorage.removeItem('film-sim-logo') } catch { /* abaikan */ }
   }
 
@@ -382,6 +465,23 @@ export default function App() {
     }
   }
 
+  async function importRecipe(event) {
+    const file = event.target.files[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      if (file.size > 12_000_000) throw new Error('File terlalu besar.')
+      const recipe = parseRecipe(await file.text(), ORIGINAL)
+      const base = recipe.name
+      for (let n = 2; recipes.some((r) => r.name === recipe.name); n++) recipe.name = `${base} ${n}`
+      await saveRecipe(recipe)
+      setRecipes((list) => [...list, recipe])
+      setError('')
+    } catch (e) {
+      setError(e instanceof SyntaxError ? 'Ini bukan file resep Film Sim.' : e.message)
+    }
+  }
+
   // geser foto langsung di pratinjau saat tab Potong
   const panHandlers = tab === 'crop' && photo ? {
     onPointerDown: (e) => {
@@ -401,7 +501,22 @@ export default function App() {
     onPointerCancel: () => (drag.current = null),
   } : {}
 
-  // tiap foto memakai editannya sendiri; lebih dari satu dijadikan ZIP
+  // satu foto diolah penuh: potong, warna, lalu (opsional) bingkai
+  async function renderPhoto(renderer, canvas, item, { framed = true, maxSide } = {}) {
+    const image = await createImageBitmap(item.file, { imageOrientation: 'from-image' })
+    renderer.setImage(applyGeometry(image, item.geom, maxSide))
+    renderer.setLut(item.lut)
+    renderer.render(item.settings)
+    image.close()
+
+    const output = document.createElement('canvas')
+    const info = mergeInfo(await readInfo(item.file), item.settings.info)
+    const style = framed ? item.settings : { frame: 'none', stamp: item.settings.stamp }
+    compose(output, canvas, style, await photoDate(item.file), info, pickLogo(logos, item.settings.logo, info.model))
+    return output
+  }
+
+  // lebih dari satu foto dijadikan ZIP
   async function exportPhotos(items) {
     const canvas = document.createElement('canvas')
     const files = {}
@@ -412,19 +527,11 @@ export default function App() {
       for (const [i, item] of items.entries()) {
         setBusy(`${i + 1}/${items.length}`)
         try {
-          const image = await createImageBitmap(item.file, { imageOrientation: 'from-image' })
-          renderer.setImage(applyGeometry(image, item.geom))
-          renderer.setLut(item.lut)
-          renderer.render(item.settings)
-          image.close()
-
-          const output = document.createElement('canvas')
-          compose(output, canvas, item.settings, await photoDate(item.file),
-            mergeInfo(await readInfo(item.file), item.settings.info), logo)
-          const blob = await new Promise((done) => output.toBlob(done, 'image/jpeg', 0.95))
+          const output = await renderPhoto(renderer, canvas, item)
+          const { blob, extension } = await encode(output, options, item.file)
           const base = `${item.file.name.replace(/\.\w+$/, '')}-${item.lut ? lutLabel(item.lut) : item.settings.id}`
-          let name = `${base}.jpg`
-          for (let n = 2; files[name]; n++) name = `${base}-${n}.jpg`
+          let name = `${base}.${extension}`
+          for (let n = 2; files[name]; n++) name = `${base}-${n}.${extension}`
           files[name] = new Uint8Array(await blob.arrayBuffer())
         } catch {
           failed.push(item.file.name)
@@ -433,10 +540,10 @@ export default function App() {
 
       const names = Object.keys(files)
       if (names.length === 1 && items.length === 1) {
-        saveFile(new Blob([files[names[0]]], { type: 'image/jpeg' }), names[0])
+        saveFile(new Blob([files[names[0]]]), names[0])
       } else if (names.length) {
         setBusy('ZIP...')
-        // level 0: JPG sudah terkompres
+        // level 0: gambar sudah terkompres
         const data = await new Promise((resolve, reject) =>
           zip(files, { level: 0 }, (err, out) => (err ? reject(err) : resolve(out))))
         saveFile(new Blob([data], { type: 'application/zip' }), 'film-sim.zip')
@@ -450,6 +557,39 @@ export default function App() {
     }
   }
 
+  async function openCollage() {
+    const items = photos.filter((p) => targets.includes(p)).slice(0, 4)
+    setCollage(null)
+    const canvas = document.createElement('canvas')
+    let renderer
+    try {
+      renderer = createRenderer(canvas)
+      const rendered = []
+      for (const item of items) {
+        rendered.push(await renderPhoto(renderer, canvas, item, { framed: false, maxSide: 1600 }))
+      }
+      setCollage(rendered)
+    } catch {
+      setCollage(undefined)
+      setError('Gagal membuat kolase.')
+    } finally {
+      renderer?.dispose()
+    }
+  }
+
+  async function downloadCollage(template, collageOptions) {
+    setBusy('Membuat...')
+    try {
+      const output = drawCollage(collage, template, collageOptions)
+      const { blob, extension } = await encode(output, options)
+      saveFile(blob, `film-sim-${template}.${extension}`)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
   const picker = (e) => { addPhotos(e.target.files); e.target.value = '' }
   return (
     <div
@@ -459,7 +599,18 @@ export default function App() {
     >
       {/* toolbar */}
       <header className="flex shrink-0 items-center gap-2 border-b border-border bg-card/80 px-4 py-2 backdrop-blur-xl">
-        <h1 className="mr-auto text-[17px] font-semibold">Film Sim</h1>
+        <h1 className="mr-auto text-[17px] font-semibold max-sm:sr-only">Film Sim</h1>
+        <Button variant="ghost" size="icon" className="max-sm:-ml-2" disabled={!history.canUndo} onClick={undo}
+          aria-label="Undo" title="Undo (Ctrl+Z)">
+          <Undo2 />
+        </Button>
+        <Button variant="ghost" size="icon" className="max-sm:mr-auto" disabled={!history.canRedo} onClick={redo}
+          aria-label="Redo" title="Redo (Ctrl+Shift+Z)">
+          <Redo2 />
+        </Button>
+        <Button variant="ghost" size="icon" onClick={() => setShowOptions(true)} aria-label="Opsi ekspor" title="Opsi ekspor">
+          <Settings2 />
+        </Button>
         <Button variant="ghost" size="icon" asChild>
           <label aria-label="Tambah foto" title="Tambah foto">
             <ImagePlus />
@@ -531,6 +682,10 @@ export default function App() {
                   <Layers />
                   Edit Massal
                 </Button>
+                <Button variant="ghost" disabled={targets.length < 2} onClick={openCollage}>
+                  <LayoutGrid />
+                  Kolase
+                </Button>
                 {bulk && (
                   <>
                     <Button variant="ghost" onClick={() => setChecked(new Set(photos.map((p) => p.id)))}>
@@ -552,7 +707,7 @@ export default function App() {
                 {photos.map((item) => {
                   const isActive = item.id === activeId
                   const isChecked = isActive || checked.has(item.id)
-                  const filmName = item.lut ? lutLabel(item.lut) : PRESETS.find((p) => p.id === item.settings.id).name
+                  const filmName = item.lut ? lutLabel(item.lut) : presets.find((p) => p.id === item.settings.id).name
                   return (
                     <div key={item.id} className="relative w-16 shrink-0 lg:w-20">
                       <button onClick={() => setActiveId(item.id)} aria-current={isActive} title={item.file.name}
@@ -584,7 +739,7 @@ export default function App() {
           <Tabs value={tab} onValueChange={setTab}>
             <div className="sticky top-0 z-10 bg-card py-2 lg:py-4">
               <TabsList>
-                <TabsTrigger value="film">Film</TabsTrigger>
+                <TabsTrigger value="film">Film Sim</TabsTrigger>
                 <TabsTrigger value="adjust">Atur</TabsTrigger>
                 <TabsTrigger value="color">Warna</TabsTrigger>
                 <TabsTrigger value="crop">Potong</TabsTrigger>
@@ -593,8 +748,11 @@ export default function App() {
             </div>
 
             <TabsContent value="film" className="pt-1">
+              {GROUPS.map(([groupId, groupName]) => (
+                <div key={groupId}>
+                  <h2 className="mt-3 mb-1 text-[13px] font-semibold text-muted-foreground first:mt-0">{groupName}</h2>
               <div className="flex gap-3 overflow-x-auto p-1 lg:grid lg:grid-cols-3 lg:overflow-visible lg:p-0 [&>*]:w-20 [&>*]:shrink-0 lg:[&>*]:w-auto">
-                {PRESETS.map((item) => {
+                {presets.filter((p) => p.group === groupId).map((item) => {
                   const selected = !lut && settings.id === item.id
                   return (
                     <button key={item.id} aria-pressed={selected} onClick={() => choosePreset(item)}
@@ -611,16 +769,23 @@ export default function App() {
                     </button>
                   )
                 })}
-              </div>
+                  </div>
+                </div>
+              ))}
               {recipes.length > 0 && (
                 <>
                   <h2 className="mt-5 mb-2 text-[13px] font-semibold text-muted-foreground">Resep Saya</h2>
                   <div className="flex flex-wrap gap-2">
                     {recipes.map((recipe) => (
                       <div key={recipe.name} className="flex max-w-full items-center rounded-full bg-muted">
-                        <button onClick={() => applyEdit((e) => ({ settings: { ...recipe.settings, info: e.settings.info }, lut: recipe.lut }))}
+                        <button onClick={() => applyEdit((e) => ({ settings: { ...ORIGINAL, ...recipe.settings, info: e.settings.info, logo: e.settings.logo }, lut: recipe.lut }))}
                           className="h-11 min-w-0 cursor-pointer truncate pr-2 pl-4 text-[15px] font-semibold text-primary">
                           {recipe.name}
+                        </button>
+                        <button aria-label={`Bagikan resep ${recipe.name}`}
+                          onClick={() => saveFile(recipeToBlob(recipe), `resep-${recipe.name.replace(/[^\p{L}\p{N} _-]/gu, '')}.json`)}
+                          className="flex size-11 shrink-0 cursor-pointer items-center justify-center text-primary">
+                          <Share className="size-4" />
                         </button>
                         <button onClick={() => removeRecipe(recipe.name)} aria-label={`Hapus resep ${recipe.name}`}
                           className="flex size-11 shrink-0 cursor-pointer items-center justify-center text-muted-foreground">
@@ -634,6 +799,13 @@ export default function App() {
               <Button variant="secondary" className="mt-4 w-full" onClick={storeRecipe}>
                 <BookmarkPlus />
                 Simpan sebagai Resep
+              </Button>
+              <Button variant="ghost" className="mt-2 w-full" asChild>
+                <label>
+                  <FileUp />
+                  Impor Resep
+                  <input type="file" accept=".json,application/json" className="sr-only" onChange={importRecipe} />
+                </label>
               </Button>
               {savedLuts.length > 0 && (
                 <>
@@ -692,11 +864,51 @@ export default function App() {
                 key, label, min, max, value: settings[key], base: key === 'intensity' ? 1 : preset[key],
                 onChange: (v) => setSetting(key, v),
               }))} />
+              {settings.leak > 0 && (
+                <div className="mt-2 flex flex-col gap-1">
+                  <div className="flex gap-1 overflow-x-auto [&>*]:shrink-0">
+                    {LEAK_COLORS.map(([name, color]) => (
+                      <button key={name} aria-label={`Warna ${name}`} title={name}
+                        aria-pressed={JSON.stringify(settings.leakColor) === JSON.stringify(color)}
+                        onClick={() => setSetting('leakColor', color)}
+                        className="flex size-11 cursor-pointer items-center justify-center rounded-full">
+                        <span className={cn('size-7 rounded-full', JSON.stringify(settings.leakColor) === JSON.stringify(color) && 'ring-3 ring-foreground ring-offset-2 ring-offset-card')}
+                          style={{ background: `rgb(${color.map((v) => Math.round(v * 255))})` }} />
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-2 overflow-x-auto pb-1 [&>*]:shrink-0">
+                    {LEAK_SPOTS.map(([name, x, y]) => (
+                      <Button key={name} variant="secondary" className="px-3"
+                        onClick={() => applyEdit((e) => ({ settings: { ...e.settings, leakX: x, leakY: y } }))}>
+                        {name}
+                      </Button>
+                    ))}
+                    <Button variant="secondary" className="px-3"
+                      onClick={() => applyEdit((e) => ({ settings: { ...e.settings, leakX: Math.random(), leakY: Math.random() } }))}>
+                      Acak
+                    </Button>
+                  </div>
+                </div>
+              )}
               <Button variant="ghost" className="w-full" disabled={!changed}
                 onClick={() => applyEdit((e) => ({ settings: keepStyle(settingsFrom(preset), e.settings) }))}>
                 <RotateCcw />
                 Atur Ulang
               </Button>
+              {!lut && settings.id !== 'original' && (changed || overrides[settings.id]) && (
+                <div className="grid gap-1">
+                  {changed && (
+                    <Button variant="secondary" onClick={savePreset}>
+                      <BookmarkPlus />
+                      Simpan ke Preset {preset.name}
+                    </Button>
+                  )}
+                  {overrides[settings.id] && (
+                    <Button variant="ghost" onClick={resetPreset}>Kembalikan Preset Asli</Button>
+                  )}
+                </div>
+              )}
             </TabsContent>
 
             <TabsContent value="color">
@@ -768,16 +980,36 @@ export default function App() {
               </div>
               {settings.frame === 'info' && (
                 <div className="mt-4 flex flex-col gap-2">
+                  <h2 className="text-[13px] font-semibold text-muted-foreground">Logo</h2>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'auto', name: 'Otomatis' }, { id: 'none', name: 'Tanpa' },
+                      ...(logoUrl ? [{ id: 'custom', name: 'Logo saya', url: logoUrl }] : []),
+                      ...LOGOS,
+                    ].map((item) => (
+                      <button key={item.id} title={item.name} aria-label={item.name}
+                        aria-pressed={settings.logo === item.id} onClick={() => setSetting('logo', item.id)}
+                        className={cn('flex h-11 cursor-pointer items-center justify-center rounded-xl px-2 text-[13px] font-semibold',
+                          item.url ? 'bg-white' : 'bg-muted', settings.logo === item.id && 'ring-3 ring-primary')}>
+                        {item.url ? <img src={item.url} alt="" className="max-h-7 max-w-full object-contain" /> : item.name}
+                      </button>
+                    ))}
+                  </div>
+                  {settings.logo === 'auto' && (
+                    <p className="text-[13px] text-muted-foreground">
+                      {LOGOS.find((l) => l.id === detectLogo(mergeInfo(exif, settings.info).model))?.name
+                        ?? 'Belum ada logo yang cocok dengan nama kamera'}
+                    </p>
+                  )}
                   <div className="flex items-center gap-2">
                     <Button variant="secondary" className="flex-1" asChild>
                       <label>
-                        {logoUrl && <img src={logoUrl} alt="" className="h-6 max-w-16 rounded bg-white object-contain" />}
-                        {logoUrl ? 'Ganti Logo' : 'Unggah Logo'}
+                        {logoUrl ? 'Ganti Logo Saya' : 'Unggah Logo Lain'}
                         <input type="file" accept="image/*" className="sr-only" onChange={changeLogo} />
                       </label>
                     </Button>
                     {logoUrl && (
-                      <Button variant="ghost" size="icon" onClick={removeLogo} aria-label="Hapus logo">
+                      <Button variant="ghost" size="icon" onClick={removeLogo} aria-label="Hapus logo saya">
                         <Trash2 />
                       </Button>
                     )}
@@ -805,6 +1037,9 @@ export default function App() {
           </Tabs>
         </aside>
       </div>
+
+      <ExportDialog open={showOptions} onOpenChange={setShowOptions} options={options} onChange={changeOptions} />
+      <CollageDialog photos={collage} busy={busy} onClose={() => setCollage(undefined)} onDownload={downloadCollage} />
 
       <Dialog open={!!reference} onOpenChange={(open) => !open && !busy && setReference(null)}>
         {reference && (

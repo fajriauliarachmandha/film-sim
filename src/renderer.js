@@ -21,7 +21,9 @@ uniform float lutSize, useLut;
 uniform float exposure, contrast, saturation, temp, tint, fade, mono, grain, vignette, intensity;
 uniform vec3 shadow, highlight, mixer;
 uniform vec2 grainScale;
-uniform float halation, leak, lod, aspect;
+uniform float halation, leak, lod, aspect, leakSize;
+uniform vec2 leakPos;
+uniform vec3 leakColor;
 uniform sampler2D curve;
 uniform vec3 hsl[8];
 
@@ -109,8 +111,10 @@ void main() {
 
   // light leak: bocoran cahaya dari tepi
   if (leak > 0.0) {
-    vec3 light = vec3(1.0, 0.38, 0.08) * (1.0 - smoothstep(0.0, 0.75, length((uv - vec2(0.0, 0.3)) * vec2(1.6, 0.7))))
-      + vec3(0.9, 0.12, 0.2) * (1.0 - smoothstep(0.0, 0.55, length(uv - vec2(1.02, 0.0))));
+    // bocoran utama di posisi pilihan, ditambah bocoran tipis dengan warna bergeser di sisi seberang
+    vec2 d = (uv - leakPos) * vec2(1.0, 1.0 / max(aspect, 0.4)) * vec2(1.4, 1.0);
+    vec3 light = leakColor * (1.0 - smoothstep(0.0, leakSize, length(d)))
+      + leakColor.gbr * 0.55 * (1.0 - smoothstep(0.0, leakSize * 0.7, length(uv - (vec2(1.0) - leakPos))));
     c = 1.0 - (1.0 - c) * (1.0 - clamp(light * leak, 0.0, 1.0));
   }
 
@@ -216,6 +220,9 @@ export function createRenderer(canvas) {
       gl.uniform3fv(loc('highlight'), s.highlight)
       gl.uniform3fv(loc('mixer'), s.mix)
       gl.uniform1f(loc('lutSize'), lutSize)
+      gl.uniform2f(loc('leakPos'), s.leakX, s.leakY)
+      gl.uniform1f(loc('leakSize'), s.leakSize)
+      gl.uniform3fv(loc('leakColor'), s.leakColor)
       gl.uniform3fv(loc('hsl'), s.hsl.flat())
       gl.uniform1f(loc('aspect'), canvas.width / canvas.height)
       gl.uniform1f(loc('lod'), Math.max(0, Math.log2(Math.max(canvas.width, canvas.height) / 250)))

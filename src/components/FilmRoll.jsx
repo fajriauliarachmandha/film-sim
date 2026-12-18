@@ -11,6 +11,10 @@ const ROLLS = {
   cinestill: ['#3b4a8c', '800'],
   trix: ['#48484a', '400'],
   acros: ['#6e6e73', '100'],
+  ixus: ['#2a6fb5', 'IXUS'], finepix: ['#2e8b57', 'FP'], cybershot: ['#3a3a8c', 'CS'], exilim: ['#c0392b', 'EX'],
+  coolpix: ['#c99a1f', 'CP'], easyshare: ['#d9822b', 'ES'], grpositive: ['#4a4a4f', 'GR'], flash: ['#8e8e93', '⚡'],
+  tokyo: ['#7fb5d9', '東京'], kyoto: ['#a88f6b', '京'], shonan: ['#2aa8b8', '湘'], showa: ['#b5651d', '昭'],
+  neon: ['#c2185b', '夜'], harajuku: ['#e58fb0', '原'], kanto: ['#5b8c85', '関'], hokkaido: ['#9db8cf', '雪'],
   lut: ['#2f6fd6', 'LUT'],
 }
 
